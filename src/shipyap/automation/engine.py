@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 
-from shipyap.automation import factcheck, plan_route, repair, rotation
+from shipyap.automation import factcheck, outage, plan_route, repair, rotation
 from shipyap.automation.config import AutomationError, Config
 from shipyap.automation.selection import select_sources
 from shipyap.automation.state import State, run_lock
@@ -52,7 +52,7 @@ from shipyap.editorial.service import build_from_response, prepare_build
 from shipyap.editorial.sources import load_verified_snapshot
 from shipyap.editorial.supersession import Record
 from shipyap.evidence.report import canonical_json
-from shipyap.ingestion.errors import IngestionError
+from shipyap.ingestion.errors import IngestErrorCode, IngestionError
 from shipyap.ingestion.github import Transport
 from shipyap.ingestion.request import IngestionRequest, parse_allow_repo
 from shipyap.ingestion.service import run_ingestion
@@ -134,6 +134,8 @@ class RunResult:
     notes: list[str] = field(default_factory=list)  # style flags for the owner; never failures
     repairs: list[str] = field(default_factory=list)  # one line per repaired draft, with its cost
     shelved: list[str] = field(default_factory=list)  # drafts shelved this run, with reasons
+    temporary: list[str] = field(default_factory=list)  # "repo: code", retried next run
+    outage: str = ""  # GitHub out of reach for long enough to tell the owner, once
     usage_limit: DraftingError | None = None  # the provider's usage-limit refusal, if any
     # The plan route (C3) only; always empty on the anthropic-api route.
     needs_model: list[str] = field(default_factory=list)  # request hashes waiting in the outbox
@@ -799,9 +801,12 @@ def _run_plan(config, transport, state, now, reexamine, retry_now, resume) -> Ru
     drafter.start()
     pending = plan_route.load_follow_up(config.state)
     if pending is not None:
-        result = _run_follow_up(config, state, lambda: drafter, pending)
+        offline = None if resume else _offline_follow_up(config, transport, state, now)
+        result = offline or _run_follow_up(config, state, lambda: drafter, pending)
     else:
-        result = _run_unheld(config, transport, state, True, lambda: drafter, now, reexamine, True)
+        result = _run_unheld(
+            config, transport, state, True, lambda: drafter, now, reexamine, True, resume
+        )
     blocked = result.plan_blocked
     if blocked is not None and blocked.code == DraftingErrorCode.PLAN_USAGE_LIMIT:
         until = blocked.resets_at or now + plan_route.PLAN_LIMIT_HOLD
@@ -938,6 +943,8 @@ def _finish(result: RunResult) -> RunResult:
         result.statuses.append("PLAN_CAP_REACHED")
     if result.needs_model:
         result.statuses.insert(0, "NEEDS_MODEL")
+    if result.temporary:
+        result.statuses.append("GITHUB_RETRY_LATER")
     if result.failures:
         result.statuses.append("NEEDS_ATTENTION")
     if not result.statuses:
@@ -1009,7 +1016,59 @@ def _follow_up(config, budget, result, plan, snapshots, may_call, resumed=False)
         _repair(config, budget, result, plan, snapshots)
 
 
-def _run_unheld(config, transport, state, allow_paid, factory, now, reexamine=(), plan=False):
+# The connection itself failed, so a model call would fail too. A rate limit or a server error is
+# GitHub's own and says nothing about it.
+OFFLINE_CODES = frozenset({str(IngestErrorCode.NETWORK_ERROR), str(IngestErrorCode.TIMEOUT)})
+OFFLINE_NOTE = "offline: no model call was made; waiting work continues on the next run"
+
+
+def _retry_later(result: RunResult, repo: str, exc: IngestionError) -> None:
+    result.temporary.append(f"{repo}: {exc.code}")
+    result.notes.append(f"github: {repo}: {exc.code}; the next run retries it")
+
+
+def _record_outage(config, result, tracked, reached, unreached, now, *, new_run) -> None:
+    try:
+        result.outage = outage.update(
+            config.state, tracked, reached, unreached, now, config.utc_offset, new_run=new_run
+        )
+    except OSError:
+        # Without the record a long outage could stay quiet for ever, so this one is loud.
+        result.failures.append(f"github: OUTAGE_RECORD_UNWRITABLE: {outage.RECORD}")
+    if result.outage:
+        result.notes.append(result.outage)
+
+
+def _offline_follow_up(config, transport, state, now) -> RunResult | None:
+    """A draft's fact check or repair continues in a new run, which reads no repository: check
+    GitHub first, so an offline run asks for no model call. None: online (or nothing to check)."""
+    if not config.preferences.is_file():
+        return None
+    with RepositoryPreferences.open(config.preferences, create=False) as preferences:
+        repos = sorted(r.repo_id for r in preferences.eligible())
+    result = RunResult(follow_up_pending=True)
+    unreached: dict[str, str] = {}
+    for repo in repos:
+        try:
+            select_sources(repo, state.cursor(repo), transport)
+        except IngestionError as exc:
+            if str(exc.code) in OFFLINE_CODES:
+                unreached[repo] = str(exc.code)
+                _retry_later(result, repo, exc)
+                continue
+        except _ERRORS:
+            pass
+        return None
+    if not unreached:
+        return None
+    _record_outage(config, result, set(repos), set(), unreached, now, new_run=True)
+    result.notes.append(OFFLINE_NOTE)
+    return _finish(result)
+
+
+def _run_unheld(
+    config, transport, state, allow_paid, factory, now, reexamine=(), plan=False, resume=False
+):
     drafts_this_week = _paid_drafts_this_week(state, now)
     if config.max_new_drafts and drafts_this_week >= config.weekly_draft_cap:
         # Checked before anything is read or sent: discovery is paid too, and a run that cannot
@@ -1050,6 +1109,9 @@ def _run_unheld(config, transport, state, allow_paid, factory, now, reexamine=()
     initial_ids = {item.story.story_id for item in _available(config, set_aside)}
     result.existing_available = len(initial_ids)
     budget = (_PlanBudget if plan else _Budget)(config, state, factory, result)
+    tracked = {repo.repo_id for repo in repos}
+    reached: set[str] = set()
+    unreached: dict[str, str] = {}
     for repo in repos:
         if result.usage_limit is not None or result.plan_blocked is not None:
             break  # every further request would be refused the same way
@@ -1075,6 +1137,7 @@ def _run_unheld(config, transport, state, allow_paid, factory, now, reexamine=()
                 )
                 continue
             selection = select_sources(repo.repo_id, state.cursor(repo.repo_id), transport)
+            reached.add(repo.repo_id)
             if selection.unchanged:
                 continue
             if not selection.paths:
@@ -1116,7 +1179,17 @@ def _run_unheld(config, transport, state, allow_paid, factory, now, reexamine=()
         except plan_route.PlanPaused as exc:  # the plan route only
             _pause(result, exc, repo.repo_id)
         except _ERRORS as exc:
-            result.failures.append(f"{repo.repo_id}: {_code(exc)}")
+            if isinstance(exc, IngestionError) and exc.retryable:
+                # Nothing was recorded for this repository: the next run reads the same evidence.
+                reached.discard(repo.repo_id)
+                unreached[repo.repo_id] = str(exc.code)
+                _retry_later(result, repo.repo_id, exc)
+            else:
+                result.failures.append(f"{repo.repo_id}: {_code(exc)}")
+    _record_outage(config, result, tracked, reached, unreached, now, new_run=not resume)
+    if unreached and not reached and set(unreached.values()) <= OFFLINE_CODES:
+        result.notes.append(OFFLINE_NOTE)
+        return _finish(result)
     snapshots = _usable_snapshots(config, state, result)
     result.snapshots = snapshots
     waiting = _available(config, set_aside)

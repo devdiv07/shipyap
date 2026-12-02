@@ -66,6 +66,15 @@ REASONS = {
     "FACT_CHECK_OVERSTATED": "The stored fact check found this wording stronger than the evidence.",
     "FACT_CHECK_UNVERIFIABLE": "The stored fact check could not verify this claim.",
     "NOT_RECHECKED": "This sentence changed after the fact check; read its evidence again.",
+    "RECORDS_UNREADABLE": "Could not check against the repo records, try again.",
+    "RECORDS_DENIED": (
+        "Could not check against the repo records: permission denied. Give this account read "
+        "access to the snapshots folder; trying again will not help."
+    ),
+    "RECORDS_DAMAGED": (
+        "Could not check against the repo records: a saved snapshot is missing, damaged or "
+        "incomplete. Restore it or move it out of the snapshots folder, then start the page again."
+    ),
     "STALE": "This draft was made under older rules and cannot be approved.",
     "NO_POST": "There is no post text to approve.",
     "NEEDS_REVISION": "The saved draft needs changes before approval.",

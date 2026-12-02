@@ -1,15 +1,14 @@
 <#
-  Shipyap: what Windows runs for a shipyap://review/<story id> link (the Review button on a
-  "draft ready" notification). Registered for the current user only by setup.ps1.
+  Shipyap: what Windows runs for a shipyap://review link (the Review button on a notification):
+  shipyap://review/<story id> opens that draft, shipyap://review the drafts list. Registered for
+  the current user only by setup.ps1.
 
   Deliberately no param() block: everything Windows passes lands in $args, and anything other
   than exactly one well-formed link is refused. The config path comes from HKCU\Software\Shipyap,
-  never from the link. A review page that is already running is reused; otherwise one starts in
-  a new console window.
+  never from the link. A review page that still answers is reused; otherwise one starts in a new
+  console window on a free port. This window is hidden, so a failure is shown as a notification
+  and noted in %LOCALAPPDATA%\Shipyap\open-review.log.
 #>
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'review-link.ps1')
-$Config = $null
-try { $Config = [string](Get-ItemProperty -LiteralPath $ShipyapConfigKey -Name 'Config').Config }
-catch { exit 2 }
-exit (Open-ShipyapLink -Arguments $args -Config $Config -ScriptsDirectory $PSScriptRoot)
+exit (Invoke-ShipyapHandler -Arguments $args -ScriptsDirectory $PSScriptRoot)

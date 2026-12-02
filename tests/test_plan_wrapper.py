@@ -7,8 +7,10 @@ the child's environment, the prompt on stdin and in a file, never on the command
 
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -242,13 +244,17 @@ def test_model_plan_finds_the_workspace_in_both_quote_styles(tmp_path, quote):
     assert plan_route.signed_in_since(root) is not None
 
 
-def _notify(tmp_path, config: Path, rounds: list[dict], *extra: str):
+# The network wait, off and pointed at this computer: no test may wait for or contact GitHub.
+NO_WAIT = ("-NetworkHost", "127.0.0.1", "-NetworkPort", "9", "-NetworkWaitSeconds", "0")
+
+
+def _notify(tmp_path, config: Path, rounds: list[dict], *extra: str, network=NO_WAIT):
     runs, log, toasts = tmp_path / "runs.json", tmp_path / "pros-runs.log", tmp_path / "toasts.txt"
     runs.write_text(json.dumps(rounds), encoding="utf-8")
     env = {**os.environ, "FAKE_PROS_RUNS": str(runs), "FAKE_PROS_LOG": str(log)}
     done = powershell(
         "-Config", str(config), *PROS, "-PlanLauncherFile", sys.executable,
-        "-PlanLauncherPrefix", str(FAKE), "-NotifyLog", str(toasts), *extra,
+        "-PlanLauncherPrefix", str(FAKE), "-NotifyLog", str(toasts), *network, *extra,
         env=env, script=NOTIFY,
     )  # fmt: skip
     ran = [json.loads(x) for x in log.read_text("utf-8").splitlines()] if log.is_file() else []
@@ -307,3 +313,74 @@ def test_the_plan_route_refuses_enable_paid(tmp_path):
     done, ran, shown = _notify(tmp_path, config, [{"exit": 0, "notify": []}], "-EnablePaid")
     assert done.returncode == 1 and ran == []
     assert "never uses API credits" in shown[0]
+
+
+# --- the network wait before a run's first step -----------------------------------------------
+
+ROUND = [{"exit": 0, "notify": ["Shipyap|done"]}]
+
+
+def _network(port: int, wait: int):
+    return (
+        "-NetworkHost", "127.0.0.1", "-NetworkPort", str(port),
+        "-NetworkWaitSeconds", str(wait), "-NetworkRetrySeconds", "1",
+    )  # fmt: skip
+
+
+@pytest.fixture
+def closed_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+# Run as its own process: opens the port a few seconds in and writes the moment it did.
+COME_ONLINE = """
+import pathlib, socket, sys, time
+time.sleep(4)
+server = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+pathlib.Path(sys.argv[2]).write_text(repr(time.time()))
+time.sleep(240)
+"""
+
+
+def test_the_timer_waits_for_the_network_before_the_first_step(tmp_path, closed_port):
+    root, config = toml_workspace(tmp_path, "'")
+    opened = tmp_path / "opened.txt"
+    with subprocess.Popen([sys.executable, "-c", COME_ONLINE, str(closed_port), str(opened)]) as up:
+        try:
+            done, ran, shown = _notify(tmp_path, config, ROUND, network=_network(closed_port, 120))
+        finally:
+            up.kill()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(ran) == 1 and shown == ["Shipyap|done"]
+    # The sign-in check is the run's first step; it came after the network did.
+    signed_in = (root / "model-inbox" / "auth-status.json").stat().st_mtime
+    assert opened.is_file() and 0 <= signed_in - float(opened.read_text()) < 60
+
+
+def test_the_network_wait_stops_at_its_limit_and_the_run_goes_ahead(tmp_path, closed_port):
+    _, config = toml_workspace(tmp_path, "'", provider=None)
+    started = time.monotonic()
+    done, ran, shown = _notify(tmp_path, config, ROUND, network=_network(closed_port, 5))
+    assert 5 <= time.monotonic() - started < 60
+    assert done.returncode == 0 and len(ran) == 1 and shown == ["Shipyap|done"]
+
+
+def test_a_stopped_workspace_never_waits_for_the_network(tmp_path, closed_port):
+    root, config = toml_workspace(tmp_path, "'", provider=None)
+    (root / "STOP").write_text("", encoding="utf-8")
+    started = time.monotonic()
+    done, ran, _ = _notify(tmp_path, config, ROUND, network=_network(closed_port, 120))
+    assert done.returncode == 0 and len(ran) == 1 and time.monotonic() - started < 60
+
+
+def test_the_network_wait_defaults_are_github_5_minutes_and_15_seconds():
+    text = NOTIFY.read_text(encoding="utf-8")
+    for default in (
+        "[string]$NetworkHost = 'api.github.com'",
+        "[int]$NetworkPort = 443",
+        "[int]$NetworkWaitSeconds = 300",
+        "[int]$NetworkRetrySeconds = 15",
+    ):
+        assert default in text

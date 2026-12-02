@@ -33,9 +33,12 @@ from shipyap.publication.ledger import (
 from shipyap.publication.x import X_MAX_WEIGHT, x_weight
 from shipyap.review.gate import Gate, Note
 from shipyap.review.service import (
+    RECORDS_CODES,
     REFUSALS,
     STALE_MESSAGE,
     Preview,
+    Refusal,
+    ReviewErrorCode,
     ReviewItem,
     ReviewState,
     XState,
@@ -43,7 +46,7 @@ from shipyap.review.service import (
     schedule_phrase,
     scope_key,
 )
-from shipyap.review.ux import attention_count, effective_gate, flagged
+from shipyap.review.ux import REASONS, attention_count, effective_gate, flagged
 from shipyap.review.ux import status as plain_status
 from shipyap.review.x_post import XPost
 
@@ -210,11 +213,15 @@ def layout(title: str, body: str, *, demo: bool = False) -> str:
     )
 
 
-def message_page(status: int, title: str, text: str, *, demo: bool = False) -> Page:
-    return Page(status, layout(title, f"<h1>{e(title)}</h1><p>{e(text)}</p>", demo=demo))
+def message_page(
+    status: int, title: str, text: str, *, demo: bool = False, retry: str = ""
+) -> Page:
+    """`retry`: the address of the same page, offered when the problem may pass by itself."""
+    again = f'<p><a href="{e(retry)}">Try again</a></p>' if retry else ""
+    return Page(status, layout(title, f"<h1>{e(title)}</h1><p>{e(text)}</p>{again}", demo=demo))
 
 
-def queue_page(items, refused, *, stopped=False, demo=False, gates=None) -> str:
+def queue_page(items, refused, *, stopped=False, demo=False, gates=None, notice="", base="") -> str:
     rows = []
     for item in sorted(
         items,
@@ -223,7 +230,7 @@ def queue_page(items, refused, *, stopped=False, demo=False, gates=None) -> str:
     ):
         state = plain_status(item, (gates or {}).get(item.story.story_id))
         rows.append(
-            f'<tr><td><a href="/story/{e(item.story.story_id)}">{e(item.story.latest.angle)}</a>'
+            f'<tr><td><a href="{base}/story/{e(item.story.story_id)}">{e(item.story.latest.angle)}</a>'
             f"<br><span class=muted>{e(item.story.repo_id)}</span></td><td>{e(state)}"
             + (
                 "<p>Earlier Buffer submissions may still exist; check Buffer.</p>"
@@ -240,7 +247,21 @@ def queue_page(items, refused, *, stopped=False, demo=False, gates=None) -> str:
         _stop_banner(stopped),
         _demo_intro(demo),
         "<h1>Drafts</h1>",
+        f"<div class=notice role=alert>{e(notice)}</div>" if notice else "",
     ]
+    locked = sum(entry.reason == Refusal.TEMPORARILY_UNREADABLE for entry in refused)
+    if locked:
+        body.append(
+            f"<p class=notice role=alert>{locked} draft{'' if locked == 1 else 's'} could not be "
+            "read just now; another program may be using the files. "
+            f'<a href="{e(base)}/queue">Try again</a></p>'
+        )
+    denied = sum(entry.reason == Refusal.PERMISSION_DENIED for entry in refused)
+    if denied:
+        body.append(
+            f"<p class=notice role=alert>{denied} draft{'' if denied == 1 else 's'} cannot be "
+            "read: permission denied. Give this account read access to the workspace folder.</p>"
+        )
     if rows:
         body.append(
             "<table><tr><th>Draft</th><th>Status</th><th></th></tr>" + "".join(rows) + "</table>"
@@ -272,6 +293,7 @@ class StoryView:
     x_sheet: XPost | None = None  # what X gets with the sheet's approval
     error: tuple[str, ...] = ()
     done: str | None = None
+    notice: str | None = None  # a warning, above the post
     confirmation: str | None = None
     focus: str = ""
     channel_id: str | None = None
@@ -295,6 +317,7 @@ def story_page(
     demo: bool = False,
     demo_example: DemoExample | None = None,
     records=(),
+    base: str = "",
 ) -> str:
     current = item.current
     gate = effective_gate(item, gate, fact_check)
@@ -312,7 +335,8 @@ def story_page(
     parts = [
         _demo_intro(demo),
         _stop_banner(stopped),
-        '<p><a href="/">&larr; All drafts</a></p>',
+        f'<p><a href="{base}/">&larr; All drafts</a></p>',
+        f"<div class=notice role=alert>{e(view.notice)}</div>" if view.notice else "",
         "<h1>Post</h1>",
         f"<div class=post><pre>{e(current.text or 'No post text was prepared.')}</pre></div>",
         f"<p class=status id=decision tabindex=-1>{e(state)}</p>",
@@ -352,18 +376,20 @@ def story_page(
     if item.state != ReviewState.REJECTED or item.publications:
         parts.append("<section id=approve>")
         if not stopped:
-            parts.append(_approve_section(item, token, view, defaults, gate))
+            parts.append(_approve_section(item, token, view, defaults, gate, base))
         parts.append("</section>")
         if demo and demo_example is not None and not stopped and not unsaved:
-            parts.append(_demo_fix(item, token, demo_example, gate))
+            parts.append(_demo_fix(item, token, demo_example, gate, base))
         if item.state != ReviewState.REJECTED:
-            parts.append(_reject_section(item, token, view))
+            parts.append(_reject_section(item, token, view, base))
     if (
         item.state == ReviewState.APPROVED
         and not demo
         and (not item.publications or item.repost_ready or item.intent is not None)
     ):
-        section = _schedule_section(item, token, scheduling and not stopped, None, x_state)
+        section = _schedule_section(
+            item, token, scheduling and not stopped, None, x_state, base, _records_problem(gate)
+        )
         if view.focus == "schedule":
             section = section.replace(
                 "<input type=text name=typed",
@@ -374,7 +400,7 @@ def story_page(
     opened = " open" if view.focus == "edit" or view.texts is not None else ""
     parts.append(f"<details id=details{opened}><summary>Details</summary>")
     if item.state != ReviewState.REJECTED and not item.stale:
-        editor = _edit_section(item, token, view)
+        editor = _edit_section(item, token, view, base)
         if view.focus == "edit":
             editor = editor.replace("<textarea ", "<textarea autofocus ", 1)
         parts.append("<section id=edit>" + editor + "</section>")
@@ -427,7 +453,7 @@ def story_page(
 # --- sections ----------------------------------------------------------------------------------
 
 
-def _demo_fix(item: ReviewItem, token: str, example: DemoExample, gate: Gate) -> str:
+def _demo_fix(item: ReviewItem, token: str, example: DemoExample, gate: Gate, base: str) -> str:
     if item.state != ReviewState.UNAPPROVED:
         return ""
     first = item.current.response.segments[0]
@@ -448,7 +474,7 @@ def _demo_fix(item: ReviewItem, token: str, example: DemoExample, gate: Gate) ->
         "<section id=fix><h2>Fix it</h2><p>SYNTHETIC SAMPLE DATA. "
         "The cited line says 3/10. Apply this scripted correction and rerun the same checks.</p>"
         f"<blockquote>{e(example.corrected)}</blockquote>"
-        f"<form method=post action=/story/{e(item.story.story_id)}/edit#fix>"
+        f"<form method=post action={base}/story/{e(item.story.story_id)}/edit#fix>"
         f"{_hidden(token, item.seq)}{fields}"
         "<button name=action value=save>Fix it and recheck</button></form></section>"
     )
@@ -542,7 +568,7 @@ def _limitations_section(item: ReviewItem) -> str:
     return "<h2>Limitations</h2><ul>" + "".join(f"<li>{e(text)}</li>" for text in items) + "</ul>"
 
 
-def _edit_section(item: ReviewItem, token: str, view: StoryView) -> str:
+def _edit_section(item: ReviewItem, token: str, view: StoryView, base: str) -> str:
     segments = item.current.response.segments
     if not segments:
         return "<h2>Edit and revalidate</h2><p>A NO_POST draft has no segments to edit.</p>"
@@ -604,7 +630,7 @@ def _edit_section(item: ReviewItem, token: str, view: StoryView) -> str:
         "line. Revalidate checks without saving; Save edit writes a new draft bundle (also for a "
         "citation-only change), records it as UNAPPROVED and withdraws any earlier approval of "
         "this story.</p>"
-        f"<form method=post action=/story/{e(item.story.story_id)}/edit#edit>"
+        f"<form method=post action={base}/story/{e(item.story.story_id)}/edit#edit>"
         f"{_hidden(token, item.seq)}{''.join(fields)}"
         "<button name=action value=check>Revalidate</button>"
         "<button name=action value=save>Save edit</button></form>"
@@ -736,14 +762,22 @@ class ApprovalDefaults:
     local: str  # the same moment on the owner's clock, for reading
 
 
-def _approve_section(item, token, view, defaults=None, gate=None) -> str:
+def _approve_section(item, token, view, defaults=None, gate=None, base="") -> str:
     sid = e(item.story.story_id)
     if view.texts is not None and (view.preview is None or view.preview.changed):
-        return f'<p>Save or discard the edit first. <a href="/story/{sid}#approve">Discard the edit</a></p>'
+        return f'<p>Save or discard the edit first. <a href="{base}/story/{sid}#approve">Discard the edit</a></p>'
     repeat = bool(item.publications or item.duplicate_posts or view.repost)
     label = "Repost" if repeat else "Approve"
     if item.repost_ready and item.intent is None:
         return "<p>A typed repost approval is recorded for this exact post. Send it below.</p>"
+    problem = _records_problem(gate)
+    if problem and not item.stale:
+        again = f' <a href="{base}/story/{sid}">Try again</a>' if problem[1] else ""
+        return (
+            "<div class=approval-blocked>"
+            f"<button disabled aria-describedby=approval-blocked-reason>{label}</button>"
+            f"<p id=approval-blocked-reason>{e(problem[0])}{again}</p></div>"
+        )
     if item.stale or (gate is not None and not gate.approvable):
         return (
             "<div class=approval-blocked>"
@@ -760,7 +794,7 @@ def _approve_section(item, token, view, defaults=None, gate=None) -> str:
             f"<p>LinkedIn target time {e(sheet.due_at)} (UTC). Approving sends nothing; Buffer has not scheduled it.</p>"
             f"<details><summary>Destination details</summary><p>Channel: {e(sheet.channel_id)}</p></details>"
             f"<h3>X (same slot, after LinkedIn)</h3>{_x_text(x_post)}"
-            f"<form method=post action=/story/{sid}/approve#approve>{_hidden(token, item.seq)}"
+            f"<form method=post action={base}/story/{sid}/approve#approve>{_hidden(token, item.seq)}"
             f"<input type=hidden name=confirmation value={_q(view.confirmation)}>"
             + _rating_choice()
             + (
@@ -770,7 +804,7 @@ def _approve_section(item, token, view, defaults=None, gate=None) -> str:
                 if view.repost
                 else "<button autofocus name=confirm value=yes>Confirm approval</button></form>"
             )
-            + f"<form method=post action=/story/{sid}/cancel#approve>{_hidden(token, item.seq)}"
+            + f"<form method=post action={base}/story/{sid}/cancel#approve>{_hidden(token, item.seq)}"
             f"<input type=hidden name=confirmation value={_q(view.confirmation)}><button>Cancel</button></form>"
         )
     channel = (
@@ -782,13 +816,21 @@ def _approve_section(item, token, view, defaults=None, gate=None) -> str:
     opened = " open" if not channel or not due or view.error and view.focus == "approve" else ""
     focus = " autofocus" if view.focus == "approve" else ""
     return (
-        f"<form method=post action=/story/{sid}/{'repost-sheet' if repeat else 'sheet'}#approve>{_hidden(token, item.seq)}"
+        f"<form method=post action={base}/story/{sid}/{'repost-sheet' if repeat else 'sheet'}#approve>{_hidden(token, item.seq)}"
         f"<details{opened}><summary>Posting destination and time</summary>"
         f"<label>LinkedIn channel id<input{focus} type=text name=channel_id value={_q(channel)} autocomplete=off></label>"
         f"<label>Target time (UTC)<input type=text name=due_at value={_q(due)} autocomplete=off></label>"
         f"<p>{e(defaults.local if defaults else 'Choose the destination and a future time.')}</p></details>"
         f"<button>{'Review repost' if repeat else 'Approve'}</button><p class=muted>Recording your decision sends nothing.</p></form>"
     )
+
+
+def _records_problem(gate: Gate | None) -> tuple[str, bool] | None:
+    """What to tell the owner, and whether trying again can help."""
+    for note in gate.document_blocks if gate is not None else ():
+        if note.code in RECORDS_CODES:
+            return REASONS[note.code], note.code == ReviewErrorCode.RECORDS_UNREADABLE
+    return None
 
 
 def _rating_choice() -> str:
@@ -838,6 +880,8 @@ def _schedule_section(
     scheduling: bool,
     publish_hint: str | None,
     x_state: XState | None = None,
+    base: str = "",
+    problem: tuple[str, bool] | None = None,
 ) -> str:
     """The current approval: its persisted send intent if any, else the one schedule action."""
     approval = item.approval
@@ -854,13 +898,15 @@ def _schedule_section(
         if intent.state != IntentState.REJECTED:  # a refused request created nothing
             parts.append(f"<p class=notice>{e(NOT_CANCELLED)}</p>")
         x_pending = x_state is not None and x_state.approval is not None and x_state.intent is None
-        if scheduling and x_pending and intent.state in LEAD_ACCEPTED:
+        if scheduling and x_pending and intent.state in LEAD_ACCEPTED and problem:
+            parts.append(f"<p class=notice>The X post was not sent. {e(problem[0])}</p>")
+        elif scheduling and x_pending and intent.state in LEAD_ACCEPTED:
             sid = e(item.story.story_id)
             parts.append(
                 "<div class=panel><p>The X post of this approval was not sent. This sends only "
                 "the X post, in one createPost request, never retried.</p>"
                 f"<p>To send it, type exactly: <b>{e(schedule_phrase(approval.approval_id))}</b>"
-                f"</p><form method=post action=/story/{sid}/schedule#schedule>{_hidden(token, item.seq)}"
+                f"</p><form method=post action={base}/story/{sid}/schedule#schedule>{_hidden(token, item.seq)}"
                 f"<input type=hidden name=approval_id value={_q(approval.approval_id)}>"
                 '<input type=text name=typed autocomplete=off aria-label="scheduling phrase">'
                 "<button>Send the X post</button></form></div>"
@@ -870,7 +916,10 @@ def _schedule_section(
         "<p>Not submitted: nothing has been sent to Buffer for this approval. The target time "
         "above is not scheduled until Buffer is asked and confirms it.</p>"
     )
-    if scheduling:
+    if scheduling and problem:
+        again = f' <a href="{base}/story/{e(item.story.story_id)}">Try again</a>'
+        parts.append(f"<p class=notice>{e(problem[0])}{again if problem[1] else ''}</p>")
+    elif scheduling:
         sid = e(item.story.story_id)
         parts.append(
             "<div class=panel>"
@@ -884,7 +933,7 @@ def _schedule_section(
             f"<tr><td>approval id</td><td>{e(approval.approval_id)}</td></tr>"
             "</table></details>"
             f"<p>To schedule, type exactly: <b>{e(schedule_phrase(approval.approval_id))}</b></p>"
-            f"<form method=post action=/story/{sid}/schedule#schedule>{_hidden(token, item.seq)}"
+            f"<form method=post action={base}/story/{sid}/schedule#schedule>{_hidden(token, item.seq)}"
             f"<input type=hidden name=approval_id value={_q(approval.approval_id)}>"
             '<input type=text name=typed autocomplete=off aria-label="scheduling phrase">'
             f"<button>{'Send confirmed repost' if item.repost_ready else 'Schedule approved post'}</button></form></div>"
@@ -932,7 +981,7 @@ def _buffer_summary(item: ReviewItem) -> str:
     return "not submitted" if item.state == ReviewState.APPROVED else ""
 
 
-def _reject_section(item, token, view=None) -> str:
+def _reject_section(item, token, view=None, base="") -> str:
     sid = item.story.story_id
     opened = " open" if view and view.focus == "reject" else ""
     focus = " autofocus" if opened else ""
@@ -940,7 +989,7 @@ def _reject_section(item, token, view=None) -> str:
     return (
         f"<details id=reject{opened}><summary>Reject</summary>"
         f"<p>A rejection is final for this story. Type: <b>{e(reject_phrase(sid))}</b></p>"
-        f"<form method=post action=/story/{e(sid)}/reject#reject>{_hidden(token, item.seq)}"
+        f"<form method=post action={base}/story/{e(sid)}/reject#reject>{_hidden(token, item.seq)}"
         f'<input{focus} type=text name=typed value={_q(typed)} autocomplete=off aria-label="rejection phrase">'
         "<button>Reject this draft</button></form></details>"
     )

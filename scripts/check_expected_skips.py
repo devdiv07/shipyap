@@ -56,6 +56,7 @@ MAX_LISTED = 10  # entries listed per bulk problem; the count is always complete
 
 _EVIDENCE_CHECK = "tests.test_evidence_check"
 _PLAN_WRAPPER = "tests.test_plan_wrapper"
+_REVIEW_CONSOLE = "tests.test_review_console"
 _EVERYWHERE = {"win32": PASSED, "linux": PASSED}
 _WINDOWS_ONLY = {"win32": PASSED, "linux": SKIPPED}
 
@@ -90,8 +91,15 @@ SECURITY_TESTS: dict[Identity, dict[str, str]] = {
             "test_an_unreadable_config_still_tells_and_fails",
             "test_a_crashed_round_still_tells_and_fails",
             "test_the_plan_route_refuses_enable_paid",
+            "test_the_timer_waits_for_the_network_before_the_first_step",
+            "test_the_network_wait_stops_at_its_limit_and_the_run_goes_ahead",
+            "test_a_stopped_workspace_never_waits_for_the_network",
+            "test_the_network_wait_defaults_are_github_5_minutes_and_15_seconds",
         )
     },
+    # What Ctrl+C shows in a real Windows console (PR #33, second review).
+    (_REVIEW_CONSOLE, "test_one_ctrl_c_says_it_waits_and_the_reply_still_arrives"): _WINDOWS_ONLY,
+    (_REVIEW_CONSOLE, "test_a_second_ctrl_c_warns_to_check_buffer"): _WINDOWS_ONLY,
 }
 WINDOWS_ONLY_TESTS = frozenset(i for i, o in SECURITY_TESTS.items() if o == _WINDOWS_ONLY)
 EXPECTED_SKIPS: dict[str, frozenset[Identity]] = {

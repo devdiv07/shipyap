@@ -29,16 +29,25 @@ function Invoke-ProsBrowser {
             if ($ExpectUrl -and -not $Opened) {
                 # Accept only the exact launch URL format, never arbitrary command output.
                 if ($Line -cmatch $ShipyapUrlPattern -and
-                    [int]$Matches[1] -ge 1 -and [int]$Matches[1] -le 65535) {
+                    [int]$Matches[2] -ge 1 -and [int]$Matches[2] -le 65535) {
                     $Opened = $true
+                    $Page = $Matches[1]
+                    # The browser gets a one-use ticket; the printed link stays unused, so it still
+                    # works once by hand. Without a key (an older or stuck page) it is opened itself.
+                    $Target = $Line
+                    $Key = Request-ShipyapGrant $Page 'key' $Matches[3]
+                    if ($Key) {
+                        $Ticket = Get-ShipyapTicketUrl $Page $Key
+                        if ($Ticket) { $Target = $Ticket }
+                    }
                     if ($Session) {
                         # Lets a notification's Review button reuse this page (owner-only file).
-                        try { Write-ShipyapSession $Session $PID $Line; $Recorded = $true }
+                        try { Write-ShipyapSession $Session $PID $Page $Key; $Recorded = $true }
                         catch { Write-Warning 'Notification links will start a new page (session not recorded).' }
                     }
-                    $Target = if ($Story) { "$Line&story=$Story" } else { $Line }
+                    if ($Story) { $Target += "&story=$Story" }
                     try { Start-Process -FilePath $Target | Out-Null }
-                    catch { Write-Warning 'The browser could not open. Ctrl+click the printed URL.' }
+                    catch { Write-Warning 'The browser could not open. Ctrl+click the printed URL (it works once).' }
                 }
             }
             $ExpectUrl = $Line -ceq 'Open this in your browser (Ctrl+click):'

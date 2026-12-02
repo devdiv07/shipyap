@@ -62,7 +62,7 @@ from shipyap.editorial.sources import VerifiedSnapshot
 from shipyap.editorial.supersession import Record, check_superseded
 from shipyap.editorial.voice import is_dry_nerdy
 from shipyap.evidence.report import canonical_json
-from shipyap.evidence.snapshot import read_input
+from shipyap.evidence.snapshot import confirmed_missing, read_or_raise
 from shipyap.evidence.strict_json import StrictJsonError, loads_strict
 from shipyap.ingestion.errors import IngestErrorCode, IngestionError
 from shipyap.ingestion.writer import publish_directory
@@ -807,11 +807,15 @@ def save_record(drafts: Path, story_id: str, record: dict) -> Path:
 
 
 def load_record(drafts: Path, story_id: str) -> dict | None:
-    """The story's repair record; None when there is none. Raises ValueError when unreadable."""
+    """The story's repair record; None when there is none. Raises ValueError when it is not a
+    valid record, OSError when it cannot be read just now (another program holds it, say)."""
     path = record_dir(drafts, story_id) / RECORD_FILE
-    if not path.exists():
+    try:
+        data = read_or_raise(path, RECORD_CAP_BYTES)
+    except OSError as exc:
+        if not confirmed_missing(exc):
+            raise
         return None
-    data = read_input(path, RECORD_CAP_BYTES)
     if not isinstance(data, bytes):
         raise ValueError("repair record unreadable")
     value = json.loads(data.decode("utf-8"))

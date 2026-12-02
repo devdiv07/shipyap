@@ -16,7 +16,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 from drafting_fake import FakeDrafter, model_text, reply
@@ -902,8 +902,11 @@ class Client:
     def __init__(self, server: ReviewServer) -> None:
         self.server = server
         self.cookie: str | None = None
+        self.key = ""
+        # Everything is served under a random path; tests name pages without it.
+        self.base = urlsplit(server.start_url).path.rstrip("/")
 
-    def request(self, method, path, form=None, headers=None, host=None):
+    def request(self, method, path, form=None, headers=None, host=None, raw=False):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(10)
         _CONNECT(sock, (HOST, self.server.server_port))
@@ -919,17 +922,33 @@ class Client:
             body = urlencode(form).encode("utf-8")
             sent.setdefault("Content-Type", "application/x-www-form-urlencoded")
         # A supplied Host header replaces the one http.client would add.
-        connection.request(method, path, body=body, headers=sent)
+        connection.request(method, path if raw else self.base + path, body=body, headers=sent)
         response = connection.getresponse()
         page = response.read().decode("utf-8")
-        result = (response.status, dict(response.getheaders()), page)
+        received = dict(response.getheaders())
         connection.close()
-        return result
+        if not raw and "Location" in received:
+            assert received["Location"].startswith(f"{self.base}/")
+            received["Location"] = received["Location"].removeprefix(self.base)
+        return response.status, received, page
+
+    def grant(self, name: str, secret: str, **kwargs):
+        """What browser-launch.ps1 asks for: 'key' for the printed link, 'ticket' for the key."""
+        return self.request("POST", f"/{name}", {"secret": secret}, **kwargs)
 
     def sign_in(self) -> None:
-        status, headers, _ = self.request("GET", f"/?token={self.server.token}")
+        query = urlsplit(self.server.start_url).query
+        status, _, self.key = self.grant("key", query.removeprefix("token="))
+        assert status == 200
+        status, headers, _ = self.request("GET", f"/?{query}")
         assert status == 303 and headers["Location"] == "/"
         self.cookie = headers["Set-Cookie"].split(";")[0]
+
+    def link(self) -> str:
+        """A sign-in address, as the handler of a notification's link gets one."""
+        status, _, ticket = self.grant("ticket", self.key)
+        assert status == 200
+        return f"/?ticket={ticket}"
 
     def post(self, path, **fields):
         return self.request("POST", path, {"token": self.server.token, **fields})
@@ -1091,9 +1110,11 @@ def test_a_request_for_another_host_name_is_refused(work, serve, host):
 def test_a_notification_link_signs_in_and_opens_that_draft(work, serve):
     client = serve(work.desk())
     client.cookie = None
-    status, headers, _ = client.request("GET", f"/?token={client.server.token}&story={work.sid}")
-    assert status == 303 and headers["Location"] == f"/story/{work.sid}"
+    status, headers, _ = client.request("GET", f"{client.link()}&story={work.sid}")
+    assert status == 303 and headers["Location"] == f"/open/{work.sid}"
     client.cookie = headers["Set-Cookie"].split(";")[0]
+    status, headers, _ = client.request("GET", headers["Location"])
+    assert status == 303 and headers["Location"] == f"/story/{work.sid}"
     status, _, page = client.request("GET", headers["Location"])
     assert status == 200 and work.sid in page
 
@@ -1126,7 +1147,7 @@ def test_a_notification_link_signs_in_and_opens_that_draft(work, serve):
 def test_a_malformed_notification_story_lands_on_the_queue(work, serve, story):
     client = serve(work.desk())
     client.cookie = None
-    status, headers, _ = client.request("GET", f"/?token={client.server.token}&story={story}")
+    status, headers, _ = client.request("GET", f"{client.link()}&story={story}")
     assert status == 303 and headers["Location"] == "/"
 
 
@@ -1145,7 +1166,7 @@ def test_pages_and_actions_need_the_session(work, serve):
     assert client.request("GET", "/?token=wrong")[0] == 403
     status, _, _ = client.post(f"/story/{work.sid}/reject", seq="0", typed=reject_phrase(work.sid))
     assert status == 403
-    client.cookie = f"pros_review={client.server.token}"
+    client.cookie = f"pros_review_{client.server.server_port}={client.server.session}"
     status, _, _ = client.request(
         "POST",
         f"/story/{work.sid}/reject",
@@ -1245,7 +1266,7 @@ def test_malformed_forms_are_refused(work, serve):
     connection.sock = sock
     body = f"token={token}&seq=0&typed=a&typed={reject_phrase(work.sid)}".replace(" ", "+")
     headers = {"Content-Type": "application/x-www-form-urlencoded", "Cookie": client.cookie}
-    connection.request("POST", path, body=body.encode(), headers=headers)
+    connection.request("POST", client.base + path, body=body.encode(), headers=headers)
     assert connection.getresponse().status == 400
     connection.close()
     assert work.desk().item(work.sid).state == ReviewState.UNAPPROVED

@@ -17,6 +17,7 @@ Threat model for snapshot reads:
 import hashlib
 import os
 import stat
+import sys
 from pathlib import Path
 
 from shipyap.evidence.report import ErrorCode, SourceReason
@@ -26,21 +27,63 @@ INPUT_CAP_BYTES = 1024 * 1024
 SOURCE_CAP_BYTES = 64 * 1024 * 1024
 _CHUNK_BYTES = 1024 * 1024
 
+_ACCESS_DENIED = 5  # Windows error codes
+_NETWORK_PATH_GONE = frozenset({53, 67})  # reported as FileNotFoundError, like a missing file
+
 _Identity = tuple[int, int, int, int]
 
 
 def read_input(path: Path, cap: int = INPUT_CAP_BYTES) -> bytes | UnreadableInput:
     """Read an operator-designated input file; errors are codes, never OS messages."""
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):  # also avoids blocking on FIFOs
-            return UnreadableInput(ErrorCode.INPUT_UNREADABLE)
-        with open(path, "rb") as handle:
-            data = handle.read(cap + 1)
+        return read_or_raise(path, cap)
     except (OSError, ValueError):
         return UnreadableInput(ErrorCode.INPUT_UNREADABLE)
+
+
+def read_or_raise(path: Path, cap: int = INPUT_CAP_BYTES) -> bytes | UnreadableInput:
+    """`read_input` for a caller that must tell a missing file from one that cannot be read just
+    now: the OSError is raised, and that caller drops its message."""
+    if not stat.S_ISREG(os.stat(path).st_mode):  # also avoids blocking on FIFOs
+        return UnreadableInput(ErrorCode.INPUT_UNREADABLE)
+    with open(path, "rb") as handle:
+        data = handle.read(cap + 1)
     if len(data) > cap:
         return UnreadableInput(ErrorCode.INPUT_TOO_LARGE)
     return data
+
+
+def confirmed_missing(exc: OSError) -> bool:
+    """The path is not there. A network path that is gone says nothing about the file on it."""
+    if not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return False
+    return _windows_error(exc) not in {0, *_NETWORK_PATH_GONE}
+
+
+def permission_denied(exc: OSError) -> bool:
+    """The owner's account may not read it, so trying again does not help; a file that another
+    program holds open (the same PermissionError on Windows) is not that."""
+    if not isinstance(exc, PermissionError):
+        return False
+    return sys.platform != "win32" or _windows_error(exc) == _ACCESS_DENIED
+
+
+def _windows_error(exc: OSError) -> int | None:
+    """The Windows error code behind `exc`. Python's own `open` does not keep it, so the path is
+    opened once more for reading, sharing everything: 0 when that now works, None if unknown."""
+    code = getattr(exc, "winerror", None)
+    if code is not None or sys.platform != "win32" or not isinstance(exc.filename, str):
+        return code
+    import _winapi  # CreateFile and CloseHandle only (a test checks that)
+
+    try:
+        # Never FILE_FLAG_BACKUP_SEMANTICS: with the backup privilege (an elevated shell may have
+        # it) that ignores the file's permissions. Directories come with their code already.
+        handle = _winapi.CreateFile(exc.filename, 0x80000000, 7, 0, 3, 0, 0)
+    except OSError as again:
+        return again.winerror
+    _winapi.CloseHandle(handle)
+    return 0
 
 
 def observe_digest(root: Path, relative: str, cap: int = SOURCE_CAP_BYTES) -> DigestObservation:

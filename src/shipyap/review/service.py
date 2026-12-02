@@ -27,7 +27,7 @@ Approval and rejection. Approval loads the current draft bundle with the publish
 `load_candidate` (COMPLETE, READY_FOR_REVIEW, no blocking finding), requires the same typed phrase
 inside the service, and records the ledger approval and its APPROVED decision in one
 transaction. Before that, the gate (`review.gate`) must pass: no sentence OUTDATED by a later
-record of the same revision (from the supplied snapshots) and no CONTRADICTED or OUTDATED verdict
+record of the same revision (from the supplied snapshots, every one of them read) and no CONTRADICTED or OUTDATED verdict
 of the stored fact check on words it actually read. Rejection needs a typed phrase too and is final for the story. Approving sends
 nothing; the scheduler refuses any approval a later decision withdrew.
 
@@ -90,8 +90,8 @@ from shipyap.automation.repair import (
 )
 from shipyap.drafting.story_draft import LINK_CAP_BYTES, LINK_FILE, link_document
 from shipyap.drafting.story_draft import story_paths as _story_paths
-from shipyap.editorial.bundle import BundleIncomplete, verify_bundle
-from shipyap.editorial.errors import EditorialError
+from shipyap.editorial.bundle import BundleIncomplete, BundleUnreadable, verify_bundle
+from shipyap.editorial.errors import EditorialError, EditorialErrorCode
 from shipyap.editorial.grounding import (
     check_draft,
     checked_under_other_rules,
@@ -110,7 +110,7 @@ from shipyap.editorial.service import build_from_response, prepare_build
 from shipyap.editorial.sources import VerifiedSnapshot, load_verified_snapshot
 from shipyap.editorial.supersession import Record, check_superseded
 from shipyap.evidence.report import canonical_json
-from shipyap.evidence.snapshot import read_input
+from shipyap.evidence.snapshot import confirmed_missing, permission_denied, read_or_raise
 from shipyap.evidence.strict_json import StrictJsonError, loads_strict
 from shipyap.publication.approval import Approval, Candidate
 from shipyap.publication.errors import PublicationError, PublicationErrorCode
@@ -169,6 +169,8 @@ class Refusal(StrEnum):
     SHELVED = "SHELVED"
     HELD_BACK = "HELD_BACK"
     REPAIR_INVALID = "REPAIR_INVALID"
+    TEMPORARILY_UNREADABLE = "TEMPORARILY_UNREADABLE"  # listed only; never decides anything
+    PERMISSION_DENIED = "PERMISSION_DENIED"  # the same
 
 
 REFUSALS: dict[Refusal, str] = {
@@ -203,6 +205,8 @@ REFUSALS: dict[Refusal, str] = {
         "the auto-repair record or its repaired draft is unreadable, modified or not built from "
         "this story's draft"
     ),
+    Refusal.TEMPORARILY_UNREADABLE: "its files could not be read just now; try again",
+    Refusal.PERMISSION_DENIED: "this account has no permission to read its files",
 }
 
 
@@ -225,6 +229,11 @@ class ReviewErrorCode(StrEnum):
     STALE_DRAFT = "STALE_DRAFT"
     EVAL_CASE_NOT_SAVED = "EVAL_CASE_NOT_SAVED"
     RATING_INVALID = "RATING_INVALID"
+    TEMPORARILY_UNREADABLE = "TEMPORARILY_UNREADABLE"
+    PERMISSION_DENIED = "PERMISSION_DENIED"
+    RECORDS_UNREADABLE = "RECORDS_UNREADABLE"
+    RECORDS_DENIED = "RECORDS_DENIED"
+    RECORDS_DAMAGED = "RECORDS_DAMAGED"
 
 
 MESSAGES: dict[ReviewErrorCode, str] = {
@@ -266,7 +275,37 @@ MESSAGES: dict[ReviewErrorCode, str] = {
     ReviewErrorCode.EVAL_CASE_NOT_SAVED: (
         "the decision was recorded, but its eval case file could not be written"
     ),
+    ReviewErrorCode.TEMPORARILY_UNREADABLE: (
+        "This draft's files could not be read just now; another program may be using them. "
+        "Try again."
+    ),
+    ReviewErrorCode.PERMISSION_DENIED: (
+        "permission denied: this account may not read this draft's files. Trying again will not "
+        "help; give the account read access to the workspace folder."
+    ),
+    ReviewErrorCode.RECORDS_UNREADABLE: "could not check against the repo records, try again",
+    ReviewErrorCode.RECORDS_DENIED: (
+        "could not check against the repo records: permission denied. Trying again will not help; "
+        "give this account read access to the snapshots folder."
+    ),
+    ReviewErrorCode.RECORDS_DAMAGED: (
+        "could not check against the repo records: a saved snapshot is missing, damaged or "
+        "incomplete. Restore it or move it out of the snapshots folder, then start the page again."
+    ),
     ReviewErrorCode.RATING_INVALID: "the rating must be a whole number from 1 to 5, or left out",
+}
+
+# A note of the gate with one of these codes: the later records could not all be compared.
+RECORDS_CODES = frozenset(
+    {
+        ReviewErrorCode.RECORDS_UNREADABLE,
+        ReviewErrorCode.RECORDS_DENIED,
+        ReviewErrorCode.RECORDS_DAMAGED,
+    }
+)
+UNREADABLE = {
+    ReviewErrorCode.TEMPORARILY_UNREADABLE: Refusal.TEMPORARILY_UNREADABLE,
+    ReviewErrorCode.PERMISSION_DENIED: Refusal.PERMISSION_DENIED,
 }
 
 RATINGS = (1, 2, 3, 4, 5)  # "would I post this proudly", optional at Approve (C2a)
@@ -286,6 +325,7 @@ class ReviewError(Exception):
         super().__init__(f"{code}: {MESSAGES[code]}")
         self.code = code
         self.details = details
+        self.decision: ReviewDecision | None = None  # EVAL_CASE_NOT_SAVED: what was recorded
 
 
 class _Refused(Exception):
@@ -450,7 +490,8 @@ class ReviewDesk:
         self.eval_cases = eval_cases
         self.x_channel_id = x_channel_id  # "": X is off
         self._demo_mode = demo_mode
-        self._verified: dict[Path, VerifiedSnapshot | None] = {}
+        # Verified snapshots never change. A failed read is never kept: it is tried every time.
+        self._verified: dict[Path, VerifiedSnapshot] = {}
         # Fail at start, not at the first click: both stores must open. The ledger may be new.
         StoryBacklog.open(backlog, create=False).close()
         Ledger.open(ledger, create=True).close()
@@ -464,7 +505,9 @@ class ReviewDesk:
     def queue(self) -> tuple[list[ReviewItem], list[Unreviewable]]:
         try:
             names = sorted(entry.name for entry in os.scandir(self.drafts))
-        except OSError:
+        except OSError as exc:
+            if not confirmed_missing(exc):
+                raise _unreadable(exc) from None
             raise ReviewError(ReviewErrorCode.DRAFTS_DIR_INVALID) from None
         items, refused = [], []
         with self._stores() as (backlog, ledger):
@@ -476,15 +519,17 @@ class ReviewDesk:
                     items.append(self._load(match.group(1), backlog, ledger))
                 except _Refused as exc:
                     refused.append(Unreviewable(match.group(1), exc.reason))
+                except ReviewError as exc:
+                    if exc.code not in UNREADABLE:
+                        raise
+                    refused.append(Unreviewable(match.group(1), UNREADABLE[exc.code]))
         # Only drafts with zero blocks are offered. One the owner already acted on stays listed,
-        # and so does a stale one: it can never be approved, only rejected (an eval case).
+        # and so does a stale one: it can never be approved, only rejected (an eval case). One
+        # that only could not be compared with the records just now is not held back for it.
         held = [
             item
             for item in items
-            if not item.decisions
-            and not item.stale
-            and not self.gate(item).approvable
-            and not any(n.code == "FACT_CHECK_REQUIRED" for n in self.gate(item).document_blocks)
+            if not item.decisions and not item.stale and _held_back(self.gate(item))
         ]
         refused += [Unreviewable(item.story.story_id, Refusal.HELD_BACK) for item in held]
         items = [item for item in items if item not in held]
@@ -493,9 +538,12 @@ class ReviewDesk:
         return items, refused
 
     def item(self, story_id: str) -> ReviewItem:
-        if not re.fullmatch(r"[0-9a-f]{64}", story_id) or not _exists(
-            _story_paths(self.drafts, story_id).link
-        ):
+        if not re.fullmatch(r"[0-9a-f]{64}", story_id):
+            raise ReviewError(ReviewErrorCode.STORY_NOT_FOUND)
+        if not _exists(_story_paths(self.drafts, story_id).link):
+            # Confirmed only where there is a drafts directory to look in (not a missing drive).
+            if not _is_real_directory(self.drafts):
+                raise ReviewError(ReviewErrorCode.DRAFTS_DIR_INVALID)
             raise ReviewError(ReviewErrorCode.STORY_NOT_FOUND)
         with self._stores() as (backlog, ledger):
             try:
@@ -596,21 +644,32 @@ class ReviewDesk:
     def records(self, brief: Brief) -> tuple[Record, ...]:
         """The files of every supplied snapshot of the brief's repository and revision (the
         supersession check keeps their later records)."""
-        found = []
+        return self._compared(brief)[0]
+
+    def _compared(self, brief: Brief) -> tuple[tuple[Record, ...], ReviewErrorCode | None]:
+        """`records`, and why they may not be all of them. Which repository and revision an
+        unreadable snapshot holds is unknown, so any one of them counts. A complete snapshot
+        whose files are no text (or too large) was read; as before, it holds no records."""
+        found: list[Record] = []
+        problem = None
         for directory in self.snapshots:
-            if directory not in self._verified:
+            snapshot = self._verified.get(directory)
+            if snapshot is None:
                 try:
-                    self._verified[directory] = load_verified_snapshot(directory)
-                except (EditorialError, OSError):
-                    self._verified[directory] = None
-            snapshot = self._verified[directory]
+                    snapshot = self._verified[directory] = load_verified_snapshot(directory)
+                except EditorialError as exc:
+                    if exc.code != EditorialErrorCode.SNAPSHOT_SOURCE_UNSUPPORTED:
+                        problem = problem or _why_unreadable(directory)
+                    continue
+                except OSError:
+                    problem = problem or _why_unreadable(directory)
+                    continue
             if (
-                snapshot is not None
-                and snapshot.source_url == brief.snapshot.source_url
+                snapshot.source_url == brief.snapshot.source_url
                 and snapshot.revision_sha == brief.snapshot.revision_sha
             ):
                 found += [Record(s.path, tuple(s.lines)) for s in snapshot.sources]
-        return tuple(found)
+        return tuple(found), problem
 
     def x_post(self, item: ReviewItem) -> XPost:
         """The X text of the draft under review, judged now."""
@@ -785,6 +844,9 @@ class ReviewDesk:
         expected = schedule_phrase(approval.approval_id)
         if not hmac.compare_digest(typed.encode("utf-8"), expected.encode("utf-8")):
             raise ReviewError(ReviewErrorCode.SCHEDULE_NOT_CONFIRMED)
+        problem = self._compared(item.current.brief)[1]
+        if problem is not None:
+            raise ReviewError(problem)
         # The exact approved channel and time, never values from the form.
         candidate = self._candidate(item, approval.channel_id, approval.due_at, now)
         x_state = self.x_state(item)
@@ -821,12 +883,19 @@ class ReviewDesk:
                 origin="review",
             )
 
+    def submissions(self, story_id: str) -> tuple[PriorPost, ...]:
+        """Every request to Buffer recorded for the story, from the ledger alone: whether its
+        files can be read does not matter."""
+        with Ledger.open(self.ledger_path, create=False) as ledger:
+            return ledger.publication_posts(story_id)
+
     # --- internals -------------------------------------------------------------------------
 
     def _judge(
         self, item: ReviewItem, brief: Brief, response: DraftResponse, amap: AssertionMap
     ) -> Gate:
-        superseded = check_superseded(brief, response, self.records(brief))
+        records, problem = self._compared(brief)
+        superseded = check_superseded(brief, response, records)
         # Only a completed (or validly inherited) check is ever returned here.
         check = self.fact_check(item)
         complete = check is not None
@@ -842,10 +911,16 @@ class ReviewDesk:
         if item.stale and response == item.current.response:
             stale = Note("STALE", STALE_MESSAGE)
             gate = replace(gate, document_blocks=(stale, *gate.document_blocks))
+        if problem is not None:
+            note = Note(problem.value, MESSAGES[problem])
+            gate = replace(gate, document_blocks=(*gate.document_blocks, note))
         return gate
 
     def _require_gate(self, item: ReviewItem) -> None:
         gate = self.gate(item)
+        for note in gate.document_blocks:
+            if note.code in RECORDS_CODES:
+                raise ReviewError(ReviewErrorCode(note.code))
         if not gate.approvable:
             raise ReviewError(ReviewErrorCode.APPROVAL_BLOCKED, gate.reasons())
 
@@ -903,7 +978,9 @@ class ReviewDesk:
             with open(self.eval_cases / name, "x", encoding="utf-8") as handle:
                 json.dump(case, handle, indent=2, ensure_ascii=False)
         except OSError:
-            raise ReviewError(ReviewErrorCode.EVAL_CASE_NOT_SAVED) from None
+            error = ReviewError(ReviewErrorCode.EVAL_CASE_NOT_SAVED)
+            error.decision = decision
+            raise error from None
 
     def _candidate(
         self, item: ReviewItem, channel_id: str, due_at: str, now: datetime
@@ -1009,6 +1086,8 @@ class ReviewDesk:
             raise _Refused(Refusal.EVIDENCE_CHANGED)
         try:
             brief_bundle = verify_bundle(paths.brief, BundleKind.BRIEF)
+        except BundleUnreadable as exc:
+            raise _unreadable(exc) from None
         except BundleIncomplete:
             raise _Refused(Refusal.BRIEF_INCOMPLETE) from None
         origin = _load_draft(paths.draft, Refusal.DRAFT_INCOMPLETE)
@@ -1060,8 +1139,10 @@ class ReviewDesk:
         """The CLEAN auto-repaired draft and its record; (None, None) without a record."""
         try:
             record = load_record(self.drafts, story_id)
-        except (OSError, ValueError, UnicodeDecodeError):
+        except ValueError:
             raise _Refused(Refusal.REPAIR_INVALID) from None
+        except OSError as exc:
+            raise _unreadable(exc) from None
         if record is None:
             return None, None
         if record.get("origin_draft") != origin.directory.name:
@@ -1123,6 +1204,8 @@ class _Stores:
 def _load_draft(directory: Path, refusal: Refusal = Refusal.DRAFT_INCOMPLETE) -> Draft:
     try:
         bundle = verify_bundle(directory, BundleKind.DRAFT)
+    except BundleUnreadable as exc:
+        raise _unreadable(exc) from None
     except BundleIncomplete:
         raise _Refused(refusal) from None
     files, record = bundle.files, bundle.record
@@ -1169,26 +1252,78 @@ def _read_link(directory: Path) -> bytes:
         raise _Refused(Refusal.LINK_UNREADABLE)
     try:
         names = {entry.name for entry in os.scandir(directory)}
-    except OSError:
+        data = read_or_raise(directory / LINK_FILE, LINK_CAP_BYTES)
+    except ValueError:
         raise _Refused(Refusal.LINK_UNREADABLE) from None
-    data = read_input(directory / LINK_FILE, LINK_CAP_BYTES)
+    except OSError as exc:
+        if confirmed_missing(exc):
+            raise _Refused(Refusal.LINK_UNREADABLE) from None
+        raise _unreadable(exc) from None
     if names != {LINK_FILE} or not isinstance(data, bytes):
         raise _Refused(Refusal.LINK_UNREADABLE)
     return data
 
 
-def _exists(path: Path) -> bool:
-    try:
-        os.lstat(path)
-    except (OSError, ValueError):
+def _unreadable(exc: OSError | BundleUnreadable) -> "ReviewError":
+    """Not a refusal: nothing is known about the draft until its files can be read."""
+    denied = exc.denied if isinstance(exc, BundleUnreadable) else permission_denied(exc)
+    return ReviewError(
+        ReviewErrorCode.PERMISSION_DENIED if denied else ReviewErrorCode.TEMPORARILY_UNREADABLE
+    )
+
+
+def _held_back(gate: Gate) -> bool:
+    codes = {note.code for note in gate.document_blocks}
+    if "FACT_CHECK_REQUIRED" in codes:
         return False
-    return True
+    return bool(codes - RECORDS_CODES) or any(s.blocks for s in gate.segments)
+
+
+def _why_unreadable(directory: Path) -> ReviewErrorCode:
+    """Why a snapshot just failed to load, for the owner: the first problem met on reading all
+    of it again. The loader says only that it is not complete."""
+    pending = [directory]
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        with open(entry.path, "rb") as handle:
+                            handle.read(1)
+    except OSError as exc:
+        if permission_denied(exc):
+            return ReviewErrorCode.RECORDS_DENIED
+        if not confirmed_missing(exc):
+            return ReviewErrorCode.RECORDS_UNREADABLE
+        return ReviewErrorCode.RECORDS_DAMAGED
+    try:
+        load_verified_snapshot(directory)
+    except EditorialError:
+        return ReviewErrorCode.RECORDS_DAMAGED
+    return ReviewErrorCode.RECORDS_UNREADABLE  # readable again: the next look finds it
+
+
+def _lstat(path: Path) -> os.stat_result | None:
+    """None only when the path is confirmed missing."""
+    try:
+        return os.lstat(path)
+    except ValueError:
+        return None
+    except OSError as exc:
+        if confirmed_missing(exc):
+            return None
+        raise _unreadable(exc) from None
+
+
+def _exists(path: Path) -> bool:
+    return _lstat(path) is not None
 
 
 def _is_real_directory(path: Path) -> bool:
-    try:
-        info = os.lstat(path)
-    except (OSError, ValueError):
+    info = _lstat(path)
+    if info is None:
         return False
     reparse = getattr(info, "st_file_attributes", 0) & getattr(
         stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0

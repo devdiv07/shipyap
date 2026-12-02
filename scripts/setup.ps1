@@ -9,7 +9,7 @@
 
   It also registers a shipyap:// link handler for your Windows user only (HKCU\Software\Classes\
   shipyap and HKCU\Software\Shipyap, which holds the config path), so the Review button on a
-  "draft ready" notification opens that draft. -Remove deletes the task and both keys.
+  notification opens that draft, or the drafts list. -Remove deletes the task and both keys.
 
 .EXAMPLE
   .\scripts\setup.ps1 -Config C:\work\my-posts\pros.toml -EnablePaid

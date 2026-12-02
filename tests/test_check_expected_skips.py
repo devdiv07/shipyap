@@ -121,9 +121,9 @@ def test_linux_accepts_exactly_the_windows_only_skips(tmp_path):
     assert any(
         "skipped tests.test_evidence_check::test_windows_junction_escape: why" in x for x in lines
     )
-    # 2 evidence-check Windows security tests + 18 plan-route wrapper tests (C3, Windows PowerShell)
+    # 2 evidence-check Windows security tests + 22 wrapper tests + 2 real-console tests
     assert (
-        sum(line.startswith("- skipped") for line in lines) == len(guard.WINDOWS_ONLY_TESTS) == 20
+        sum(line.startswith("- skipped") for line in lines) == len(guard.WINDOWS_ONLY_TESTS) == 26
     )
 
 

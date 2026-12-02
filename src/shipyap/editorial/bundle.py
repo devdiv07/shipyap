@@ -32,7 +32,7 @@ from shipyap.editorial.models import (
     BundleRecord,
 )
 from shipyap.evidence.report import canonical_json
-from shipyap.evidence.snapshot import read_input
+from shipyap.evidence.snapshot import confirmed_missing, permission_denied, read_or_raise
 from shipyap.evidence.strict_json import StrictJsonError, loads_strict
 from shipyap.evidence.validation import UnreadableInput
 from shipyap.ingestion.errors import IngestErrorCode, IngestionError
@@ -51,6 +51,16 @@ _OUTPUT_CODES = {
 
 class BundleIncomplete(Exception):
     """The directory is not a complete, unmodified bundle of the expected kind."""
+
+
+class BundleUnreadable(BundleIncomplete):
+    """It could not be read just now (another program holds it, say): nothing is known about it.
+    Whoever does not tell the two apart treats it as incomplete. `denied`: the account may not
+    read it, so trying again does not help."""
+
+    def __init__(self, denied: bool = False) -> None:
+        super().__init__()
+        self.denied = denied
 
 
 @dataclass(frozen=True)
@@ -105,7 +115,11 @@ def verify_bundle(directory: Path, kind: BundleKind) -> VerifiedBundle:
     strictly valid, and every file's size and SHA-256 must equal the record."""
     try:
         return _verify(directory, kind)
-    except (OSError, ValueError, ValidationError, StrictJsonError):
+    except OSError as exc:
+        if confirmed_missing(exc):
+            raise BundleIncomplete from None
+        raise BundleUnreadable(permission_denied(exc)) from None
+    except (ValueError, ValidationError, StrictJsonError):
         raise BundleIncomplete from None
 
 
@@ -136,7 +150,7 @@ def _verify(directory: Path, kind: BundleKind) -> VerifiedBundle:
 
 
 def _read(path: Path) -> bytes:
-    data = read_input(path, READ_CAP_BYTES)
+    data = read_or_raise(path, READ_CAP_BYTES)
     if isinstance(data, UnreadableInput):
         raise BundleIncomplete
     return data

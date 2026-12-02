@@ -3,6 +3,7 @@ explicit per-run flag; `eval` and `repo` are always offline."""
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -14,7 +15,7 @@ from typing import NoReturn
 from shipyap.automation import repair
 from shipyap.automation import review as review_page
 from shipyap.automation.config import load_config
-from shipyap.automation.engine import _ERRORS, _code, run
+from shipyap.automation.engine import _ERRORS, RunResult, _code, run
 from shipyap.automation.posted import check_posted
 from shipyap.automation.review import REVIEW_LEDGER
 from shipyap.drafting.errors import DraftingErrorCode
@@ -99,6 +100,8 @@ def _tell(config, result, posted: list[str]) -> None:
             "Shipyap: Anthropic usage limit reached"
             f"|{result.usage_limit.owner_message(drafted=drafted)}"
         )
+    if result.outage:
+        toasts.append(f"Shipyap needs you|{result.outage}")
     others = [f for f in result.failures if DraftingErrorCode.PROVIDER_USAGE_LIMIT not in f]
     if others:
         toasts.append(f"Shipyap needs you|{others[0][:200]}")
@@ -108,6 +111,55 @@ def _tell(config, result, posted: list[str]) -> None:
         )
     except OSError:
         pass
+
+
+HISTORY = "run-history.txt"
+HISTORY_LINES = 500
+HISTORY_WIDTH = 300
+_CODE = re.compile(
+    r"(?:(?:[\w.-]+/[\w.-]+|[a-z]+|snapshot [\w.-]+): )?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b"
+)
+
+
+def _failure_code(failure: str) -> str:
+    """The fixed code a failure line starts with. Its text (which can quote a draft, a model
+    reply or a path) never reaches the history."""
+    if failure.startswith("fact check"):
+        return "FACT_CHECK"
+    match = _CODE.match(failure)
+    return match[1] if match else "OTHER"
+
+
+def _history(config, exit_code: int, result) -> None:
+    """One line per `pros run` (a plan run has one per round) in run-history.txt: UTC time, exit
+    code, statuses and fixed failure codes. The newest HISTORY_LINES are kept. Best effort: the
+    history never changes a run's outcome."""
+    parts = [
+        f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}",
+        f"exit={exit_code}",
+        f"status={','.join(dict.fromkeys(result.statuses))}",
+    ]
+    if result.temporary:
+        parts.append(f"temporary={','.join(t.replace(': ', ':') for t in result.temporary)}")
+    if result.failures:
+        codes = dict.fromkeys(_failure_code(f) for f in result.failures)
+        parts.append(f"failures={','.join(codes)}")
+    line = " ".join(parts)[:HISTORY_WIDTH]
+    path = config.workspace_root / HISTORY
+    try:
+        kept = path.read_text("utf-8", errors="replace").splitlines() if path.exists() else []
+        temporary = path.with_name(f"{HISTORY}.tmp")
+        temporary.write_text("\n".join([*kept, line][-HISTORY_LINES:]) + "\n", "utf-8")
+        temporary.replace(path)
+    except OSError:
+        print(f"{HISTORY} could not be written; the run itself is not affected.")
+
+
+def _stopped(config, code: str) -> int:
+    """A run that ended in an error: exit 2, and in the history when the config was readable."""
+    if config is not None:
+        _history(config, 2, RunResult(statuses=["NEEDS_ATTENTION"], failures=[code]))
+    return 2
 
 
 def _factcheck(args, model_factory=None) -> int:
@@ -442,6 +494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from shipyap.automation.review import serve
 
         return serve(args.config, args.port)
+    config = None
     try:
         config = load_config(args.config)
         result = run(
@@ -457,6 +510,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if result.statuses == ["NO_REPOSITORIES"]:
             _tell(config, result, [])
+            _history(config, 2, result)
             print(result.failures[0])
             return 2
         posted = check_posted(
@@ -464,6 +518,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             channels=(config.buffer_channel_id, config.x_channel_id),
         )
         _tell(config, result, posted)
+        code = 3 if result.needs_model else 2 if result.failures else 0
+        _history(config, code, result)
         print(" / ".join(dict.fromkeys(result.statuses)))
         print(f"Repositories inspected: {result.repositories_inspected}")
         print(f"New evidence examined: {result.evidence_examined}")
@@ -506,15 +562,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"NEEDS_MODEL: {len(result.needs_model)} request(s) wait in model-outbox; "
                 "scripts\\model-plan.ps1 answers them, then run pros run --resume"
             )
-            return 3
-        return 2 if result.failures else 0
+        return code
     except _ERRORS as exc:
         print(f"NEEDS_ATTENTION: {_code(exc)}")
-        return 2
+        return _stopped(config, _code(exc))
     except (ValueError, KeyError, TypeError):
         # Unusable local state must not echo persisted model/source content.
         print("NEEDS_ATTENTION: STATE_INVALID")
-        return 2
+        return _stopped(config, "STATE_INVALID")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 <#
   What the Shipyap timer runs: `shipyap run` (through its `pros` alias), then one Windows notification per line of notify.txt
-  ("Title|Text", or "Title|Text|shipyap://review/<story id>" for a toast with a Review button that
-  opens that draft), using only what ships with Windows. Python never starts a process itself.
+  ("Title|Text", or "Title|Text|shipyap://review/<story id>" for a toast whose Review button opens
+  that draft; every other toast opens the drafts list), using only what ships with Windows. Python never starts a process itself.
 
   The settings come from `pros settings` (pros reads its own TOML; this script parses none).
 
@@ -10,6 +10,8 @@
   scripts\model-plan.ps1 answers the requests it left in model-outbox and `pros run --resume`
   continues, up to plan_calls_per_day + 1 rounds. Notifications from every round are shown once,
   at the end. -EnablePaid is refused on that route: it never uses API credits.
+
+  First it waits up to 5 minutes for GitHub to accept a connection, then runs anyway.
 
   Any failure of this script itself (unreadable config, pros missing, a crashed round, the wrapper
   failing) still ends in a "Shipyap needs you" notification and a non-zero exit code.
@@ -23,7 +25,13 @@ param(
     [string]$ProsPrefix,
     [string]$PlanLauncherFile,
     [string]$PlanLauncherPrefix,
-    [string]$NotifyLog
+    [string]$NotifyLog,
+    # Before the first step, wait this long for GitHub to accept a connection (a run the timer
+    # missed starts right after boot, before Wi-Fi is up). The run goes ahead either way.
+    [string]$NetworkHost = 'api.github.com',
+    [ValidateRange(1, 65535)][int]$NetworkPort = 443,
+    [ValidateRange(0, 600)][int]$NetworkWaitSeconds = 300,
+    [ValidateRange(1, 60)][int]$NetworkRetrySeconds = 15
 )
 $ErrorActionPreference = 'Stop'
 
@@ -41,6 +49,23 @@ function Invoke-Pros([string[]]$Arguments) {
     if ($ProsPrefix) { $prefix = @($ProsPrefix) }
     $output = @(& $script:Pros @prefix @Arguments)
     return @{ Code = $LASTEXITCODE; Output = $output }
+}
+
+function Test-Network {
+    # A TCP connection that opens and closes; nothing is sent.
+    $client = New-Object Net.Sockets.TcpClient
+    try { return ($client.ConnectAsync($NetworkHost, $NetworkPort).Wait(5000) -and $client.Connected) }
+    catch { return $false }
+    finally { $client.Dispose() }
+}
+
+function Wait-Network {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $NetworkWaitSeconds) {
+        if (Test-Network) { return }
+        $left = $NetworkWaitSeconds - $clock.Elapsed.TotalSeconds
+        if ($left -gt 0) { Start-Sleep -Milliseconds ([int](1000 * [Math]::Min($NetworkRetrySeconds, $left))) }
+    }
 }
 
 function Invoke-Round([string[]]$Arguments) {
@@ -76,15 +101,9 @@ function Show-Lines {
         [IO.File]::AppendAllText($NotifyLog, (($Lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
         return
     }
-    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
-    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
-    $AppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
     foreach ($Line in $Lines) {
         $Parts = @($Line -split '\|', 3) + @('', '')
-        $Xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-        $Xml.LoadXml((New-ShipyapToastXml $Parts[0] $Parts[1] $Parts[2]))
-        $Toast = [Windows.UI.Notifications.ToastNotification]::new($Xml)
-        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppId).Show($Toast)
+        Show-ShipyapToast $Parts[0] $Parts[1] $Parts[2]
     }
 }
 
@@ -100,6 +119,9 @@ try {
     }
     $Settings = (@($settingsRun.Output) -join "`n") | ConvertFrom-Json
     $script:Notify = Join-Path ([string]$Settings.workspace_root) 'notify.txt'
+
+    # STOP: the run reads and sends nothing, so there is nothing to wait for.
+    if (-not (Test-Path -LiteralPath (Join-Path ([string]$Settings.workspace_root) 'STOP'))) { Wait-Network }
 
     if ($Settings.provider -eq 'claude-plan') {
         if ($EnablePaid) { throw 'the claude-plan route never uses API credits; run it without -EnablePaid' }

@@ -226,6 +226,10 @@ The application never approves a post for you. Scheduling is off by default and 
 separate confirmation. Create a file named `STOP` in the workspace to pause runs, approval and
 scheduling; remove it to resume. STOP does not cancel anything already submitted to Buffer.
 
+If GitHub can't be reached, the timer waits up to 5 minutes for the network, then leaves it for
+the next run without a notification (and makes no model call while offline). You are told once when GitHub has been out of reach for 3
+runs and 24 hours. `run-history.txt` in your workspace keeps one line per run (the newest 500).
+
 The timer uses the normal application environment, not the development tools. To enable it:
 
 ```powershell
@@ -237,7 +241,8 @@ If PowerShell blocks scripts, run `powershell -ExecutionPolicy Bypass -File .\sc
 
 Omit `-EnablePaid` for free runs, and always omit it with `provider = "claude-plan"`. When a draft is ready, the notification says how many drafts
 are waiting and has a **Review** button that opens that draft on the review page. If the page is
-already open, the button reuses it. Setup registers a `shipyap://` link handler for your Windows
+already open, the button reuses it; if that draft is gone, you get the newest one waiting. Every other
+Shipyap notification opens the drafts list. The printed link works once; after that, click a notification or restart the page. If a link can't be opened, a notification says so. Setup registers a `shipyap://` link handler for your Windows
 user only. Remove the timer and the handler with `.\scripts\setup.ps1 -Remove`
 (or `powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Remove`).
 
