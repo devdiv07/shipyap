@@ -80,6 +80,7 @@
     ["tests.test_automation", "test_review_refuses_an_invalid_port_before_doing_anything[65536]"],
     ["tests.test_automation", "test_review_refuses_an_invalid_port_before_doing_anything[70000]"],
     ["tests.test_automation", "test_review_refuses_an_invalid_port_before_doing_anything[not-a-port]"],
+    ["tests.test_automation", "test_run_prints_a_review_command_that_works_when_the_path_has_a_space"],
     ["tests.test_automation", "test_selection_filters_generated_binary_lock_and_unsafe_paths_and_fails_closed"],
     ["tests.test_automation", "test_style_notes_flag_length_and_machine_phrases_without_editing"],
     ["tests.test_automation", "test_the_fact_check_reads_every_file_and_flags_outdated_sentences"],

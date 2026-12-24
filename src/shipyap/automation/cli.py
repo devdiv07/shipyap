@@ -552,7 +552,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for draft in result.draft_paths:
             print(f"Review bundle: {draft}")
         print("Drafts are UNAPPROVED; semantic support remains UNKNOWN.")
-        print(f"Review: shipyap review --config {args.config}")
+        print(f'Review: shipyap review --config "{args.config}"')
         if config.plan_route:
             print(
                 "Route: claude-plan (your Claude subscription, no API credits; the dollar "

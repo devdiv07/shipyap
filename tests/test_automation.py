@@ -591,7 +591,7 @@ def test_console_command_runs_full_controlled_pipeline_and_prints_review_locatio
     assert cli.main(["run", "--config", str(path), "--allow-paid"]) == 0
     output = capsys.readouterr().out
     assert "NEW_STORY_DRAFTED" in output and "Drafts created: 1" in output
-    assert f"Review: shipyap review --config {path}" in output and str(cfg.drafts) in output
+    assert f'Review: shipyap review --config "{path}"' in output and str(cfg.drafts) in output
     assert "review-serve" not in output
     assert "UNKNOWN" in output and "UNAPPROVED" in output
     assert len(model.generations) == 2
@@ -617,6 +617,19 @@ def test_review_accepts_every_valid_port_and_zero_for_a_free_one(port, monkeypat
     monkeypatch.setattr(review_page, "serve", lambda _config, chosen: ports.append(chosen) or 0)
     assert cli.main(["review", "--config", "pros.toml", "--port", str(port)]) == 0
     assert ports == [port]
+
+
+def test_run_prints_a_review_command_that_works_when_the_path_has_a_space(
+    work, monkeypatch, capsys
+):
+    _, original = work
+    path = original.parent / "my posts" / "pros.toml"
+    path.parent.mkdir()
+    shutil.copy(original, path)
+    monkeypatch.setattr(cli, "HttpsTransport", lambda limits: Github())
+    monkeypatch.setattr(engine, "_production_model", Model)
+    assert cli.main(["run", "--config", str(path), "--allow-paid"]) == 0
+    assert f'Review: shipyap review --config "{path}"\n' in capsys.readouterr().out
 
 
 def test_a_fresh_workspace_runs_and_reviews_with_one_clear_message(tmp_path, monkeypatch, capsys):
