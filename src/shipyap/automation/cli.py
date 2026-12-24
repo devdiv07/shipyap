@@ -33,6 +33,14 @@ class RedactingArgumentParser(argparse.ArgumentParser):
         self.exit(2, f"{self.prog}: error: invalid or missing arguments (values not shown)\n")
 
 
+def _port(value: str) -> int:
+    """A TCP port; 0 lets the system pick a free one."""
+    port = int(value)
+    if not 0 <= port <= 65535:
+        raise ValueError
+    return port
+
+
 REVIEW_LINK = "shipyap://review/"  # + a 64-hex story id; scripts\open-review.ps1 opens it
 
 
@@ -372,7 +380,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "review", help="open the review page with your saved channel and the next free slot"
     )
     review.add_argument("--config", type=Path, required=True)
-    review.add_argument("--port", type=int, default=8765)
+    review.add_argument("--port", type=_port, default=8765, metavar="0-65535")
     recheck = subcommands.add_parser(
         "factcheck",
         help="re-run only the fact check on an existing draft (paid only with --allow-paid)",

@@ -600,6 +600,25 @@ def test_console_command_runs_full_controlled_pipeline_and_prints_review_locatio
     assert len(model.generations) == 2
 
 
+@pytest.mark.parametrize("port", ["-1", "65536", "70000", "not-a-port"])
+def test_review_refuses_an_invalid_port_before_doing_anything(port, monkeypatch, capsys):
+    monkeypatch.setattr(review_page, "serve", lambda *_: pytest.fail("review started"))
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["review", "--config", "pros.toml", "--port", port])
+    assert stopped.value.code == 2
+    error = capsys.readouterr().err
+    assert "[--port 0-65535]" in error and "error: invalid" in error
+    assert port not in error.replace("0-65535", "")
+
+
+@pytest.mark.parametrize("port", [0, 1, 8765, 65535])
+def test_review_accepts_every_valid_port_and_zero_for_a_free_one(port, monkeypatch):
+    ports = []
+    monkeypatch.setattr(review_page, "serve", lambda _config, chosen: ports.append(chosen) or 0)
+    assert cli.main(["review", "--config", "pros.toml", "--port", str(port)]) == 0
+    assert ports == [port]
+
+
 def test_a_fresh_workspace_runs_and_reviews_with_one_clear_message(tmp_path, monkeypatch, capsys):
     from shipyap.publication import buffer
     from shipyap.review.pages import STOP_MESSAGE
